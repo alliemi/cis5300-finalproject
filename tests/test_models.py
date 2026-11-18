@@ -1,6 +1,9 @@
 """Checks for the attention layers, backbone, data pipeline and decoding.
 
-Runs on CPU. Skipped entirely when PyTorch is not installed.
+Runs on CPU. gated_deltanet needs the fla Triton kernel, so its tests run
+only when CUDA and flash-linear-attention are available (run them once on
+the GPU box).
+Skipped entirely when PyTorch is not installed.
 """
 
 import json
@@ -19,8 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 if HAVE_TORCH:
     import torch.nn.functional as F
-    from models.attention import (ATTENTION, build_attention, linear_attention_chunked,
-                                  linear_attention_recurrent)
+    from models.attention import (ATTENTION, build_attention, _fla_kernel,
+                                  linear_attention_chunked, linear_attention_recurrent)
     from models.data import (EXTRA_QUERY_LEN, IGNORE_INDEX, BucketBatchSampler, Vocab, collate,
                              encode_record, eval_batches, load_split)
     from models.inference import greedy_decode, load_checkpoint, save_checkpoint
@@ -32,6 +35,27 @@ if HAVE_TORCH:
         base.update(kw)
         return ModelConfig(**base)
 
+HAVE_FLA_GPU = HAVE_TORCH and torch.cuda.is_available() and _fla_kernel() is not None
+FLA_ONLY = {"gated_deltanet"}
+CPU_ATTENTION = [n for n in ATTENTION if n not in FLA_ONLY] if HAVE_TORCH else []
+
+
+def recurrent_ref_loop(q, k, v, g, beta, scale):
+    """Independent, unbatched float64 gated delta rule, one (example, head) at a time:
+    S <- Diag(a) S;  S <- S - b k (k^T S) + b k v^T;  o = S^T (scale q)."""
+    B, T, H, K = q.shape
+    out = torch.zeros(B, T, H, v.shape[-1], dtype=torch.float64)
+    for b in range(B):
+        for h in range(H):
+            S = torch.zeros(K, v.shape[-1], dtype=torch.float64)
+            for t in range(T):
+                S = g[b, t, h].double().exp() * S
+                kt = k[b, t, h].double()
+                S = S - beta[b, t, h].double() * torch.outer(kt, kt @ S) \
+                      + beta[b, t, h].double() * torch.outer(kt, v[b, t, h].double())
+                out[b, t, h] = S.T @ (q[b, t, h].double() * scale)
+    return out
+
 
 @unittest.skipUnless(HAVE_TORCH, "PyTorch not installed")
 class AttentionLayerTest(unittest.TestCase):
@@ -39,7 +63,7 @@ class AttentionLayerTest(unittest.TestCase):
         torch.manual_seed(0)
 
     def test_shapes_all_layers(self):
-        for name in ATTENTION:
+        for name in CPU_ATTENTION:
             with self.subTest(name):
                 layer = build_attention(tiny_cfg(name))
                 x = torch.randn(3, 21, 32)
@@ -48,7 +72,7 @@ class AttentionLayerTest(unittest.TestCase):
     def test_causal_all_layers(self):
         """Changing tokens after position t must not change outputs at <= t."""
         T, t = 20, 11
-        for name in ATTENTION:
+        for name in CPU_ATTENTION:
             with self.subTest(name):
                 layer = build_attention(tiny_cfg(name)).double()
                 x = torch.randn(2, T, 32, dtype=torch.float64)
@@ -59,7 +83,7 @@ class AttentionLayerTest(unittest.TestCase):
                 self.assertFalse(torch.allclose(y[:, t + 1:], y2[:, t + 1:]))
 
     def test_gradients_flow(self):
-        for name in ATTENTION:
+        for name in CPU_ATTENTION:
             with self.subTest(name):
                 layer = build_attention(tiny_cfg(name))
                 layer(torch.randn(2, 9, 32)).pow(2).mean().backward()
@@ -76,6 +100,44 @@ class AttentionLayerTest(unittest.TestCase):
                 got = linear_attention_chunked(q, k, v, chunk=chunk).double()
                 torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-6)
 
+    @unittest.skipUnless(HAVE_FLA_GPU, "needs CUDA + flash-linear-attention")
+    def test_fla_kernels_match_unbatched_loop(self):
+        """Checks how we call fla (layouts, decay in log space, scale), not fla itself."""
+        from models.attention import delta_rule_fla
+        torch.manual_seed(0)
+        B, T, H, K = 2, 100, 2, 64
+        dev = "cuda"
+        q, k = (F.normalize(torch.randn(B, T, H, K, device=dev), dim=-1) for _ in range(2))
+        v = torch.randn(B, T, H, K, device=dev)
+        beta = torch.rand(B, T, H, device=dev)
+        g = F.logsigmoid(torch.randn(B, T, H, device=dev) + 3)
+        ref = recurrent_ref_loop(*(t.cpu() for t in (q, k, v, g, beta)), K ** -0.5)
+        got = delta_rule_fla(q, k, v, g, beta, K ** -0.5).double().cpu()
+        torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-3)
+
+    @unittest.skipUnless(HAVE_FLA_GPU, "needs CUDA + flash-linear-attention")
+    def test_fla_layers_causal_with_gradients(self):
+        T, t = 64, 37
+        for name in sorted(FLA_ONLY):
+            with self.subTest(name):
+                torch.manual_seed(0)
+                layer = build_attention(tiny_cfg(name, d_model=128)).cuda()
+                x = torch.randn(2, T, 128, device="cuda")
+                x2 = x.clone()
+                x2[:, t + 1:] = torch.randn(2, T - t - 1, 128, device="cuda")
+                y, y2 = layer(x), layer(x2)
+                self.assertEqual(y.shape, x.shape)
+                torch.testing.assert_close(y[:, :t + 1], y2[:, :t + 1], rtol=1e-3, atol=1e-4)
+                y.pow(2).mean().backward()
+                for pname, p in layer.named_parameters():
+                    self.assertIsNotNone(p.grad, pname)
+                    self.assertTrue(torch.isfinite(p.grad).all(), pname)
+
+    def test_fla_layers_refuse_cpu(self):
+        for name in sorted(FLA_ONLY):
+            with self.subTest(name), self.assertRaises(RuntimeError):
+                build_attention(tiny_cfg(name))(torch.randn(1, 4, 32))
+
 
 @unittest.skipUnless(HAVE_TORCH, "PyTorch not installed")
 class BackboneTest(unittest.TestCase):
@@ -87,7 +149,7 @@ class BackboneTest(unittest.TestCase):
         self.assertEqual(len(set(counts.values())), 1, counts)
 
     def test_right_padding_does_not_change_real_positions(self):
-        for name in ATTENTION:
+        for name in CPU_ATTENTION:
             with self.subTest(name):
                 torch.manual_seed(0)
                 m = LanguageModel(tiny_cfg(name)).double().eval()
@@ -95,9 +157,9 @@ class BackboneTest(unittest.TestCase):
                 padded = torch.cat([ids, torch.zeros(1, 6, dtype=torch.long)], dim=1)
                 torch.testing.assert_close(m(ids), m(padded)[:, :13])
 
-    def test_config_ignores_removed_settings(self):
-        """Checkpoints saved before gated_deltanet/kda were removed still load."""
-        old = dict(tiny_cfg("softmax").to_dict(), conv_size=4, expand_v=1.0, kernel="auto")
+    def test_config_ignores_unknown_settings(self):
+        """Checkpoints with settings this version doesn't know still load."""
+        old = dict(tiny_cfg("softmax").to_dict(), removed_setting=1)
         self.assertEqual(ModelConfig.from_dict(old), tiny_cfg("softmax"))
 
     def test_checkpoint_roundtrip(self):

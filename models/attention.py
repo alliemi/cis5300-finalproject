@@ -1,13 +1,18 @@
 """Token-mixing layers, swappable by name. Every layer maps (B, T, D) -> (B, T, D)
 and is causal: the output at position t depends only on inputs at positions <= t.
 
-    softmax   causal softmax attention with RoPE (strong baseline)
-    linear    linear attention, phi = elu + 1 (Katharopoulos et al., 2020) (simple baseline)
+    softmax         causal softmax attention with RoPE (strong baseline)
+    linear          linear attention, phi = elu + 1 (Katharopoulos et al., 2020)
+    gated_deltanet  Gated DeltaNet (Yang et al., 2025): scalar decay per head + delta rule
+
+The delta-rule recurrence runs in the flash-linear-attention (fla) Triton
+kernel, so this layer needs CUDA and `flash-linear-attention`.
 """
 
 from __future__ import annotations
 
 import functools
+import math
 
 import torch
 import torch.nn as nn
@@ -140,10 +145,34 @@ class LinearAttention(nn.Module):
         return self.o_proj(o.transpose(1, 2).reshape(B, T, D))
 
 
-# ---------------------------------------------------------------- short conv
+# ---------------------------------------------------------------- delta rule
+
+def _fla_kernel():
+    """The fla chunked kernel for GDN (scalar decay per head), or None.
+
+    Convention: q, k (B, T, H, K); v (B, T, H, V); beta (B, T, H); g is the
+    log-decay, (B, T, H).
+    """
+    try:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fn
+        return fn
+    except Exception:  # ImportError, or Triton problems at import time
+        return None
+
+
+def delta_rule_fla(q, k, v, g, beta, scale):
+    fn = _fla_kernel()
+    if fn is None:
+        raise RuntimeError("gated_deltanet needs flash-linear-attention: "
+                           "`pip install flash-linear-attention`")
+    if not q.is_cuda:
+        raise RuntimeError("gated_deltanet runs only on CUDA (fla Triton kernels)")
+    out = fn(q=q, k=k, v=v, g=g, beta=beta, scale=scale, output_final_state=False)
+    return out[0] if isinstance(out, tuple) else out
+
 
 class ShortConv(nn.Module):
-    """Causal depthwise conv over time (the optional shared --short-conv)."""
+    """Causal depthwise conv over time, as used by GDN before q, k, v."""
 
     def __init__(self, dim: int, kernel: int):
         super().__init__()
@@ -154,9 +183,61 @@ class ShortConv(nn.Module):
         return self.conv(x.transpose(1, 2))[..., :T].transpose(1, 2)
 
 
+class GatedDeltaNet(nn.Module):
+    """Gated DeltaNet: delta rule with one decay per head and a SiLU output gate."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        D, H = cfg.d_model, cfg.n_heads
+        self.h, self.dk = H, D // H
+        self.dv = int(self.dk * cfg.expand_v)
+        key_dim, val_dim = H * self.dk, H * self.dv
+
+        self.q_proj = nn.Linear(D, key_dim, bias=False)
+        self.k_proj = nn.Linear(D, key_dim, bias=False)
+        self.v_proj = nn.Linear(D, val_dim, bias=False)
+        self.q_conv = ShortConv(key_dim, cfg.conv_size)
+        self.k_conv = ShortConv(key_dim, cfg.conv_size)
+        self.v_conv = ShortConv(val_dim, cfg.conv_size)
+        self.b_proj = nn.Linear(D, H, bias=False)
+
+        n_decay = H       # one decay per head, full-rank output gate
+        self.a_proj = nn.Linear(D, H, bias=False)
+        self.g_proj = nn.Linear(D, val_dim, bias=False)
+        # Mamba-style decay parameterization: g = -exp(A_log) * softplus(a + dt_bias)
+        self.A_log = nn.Parameter(torch.log(torch.empty(H).uniform_(1, 16)))
+        dt = torch.exp(torch.empty(n_decay).uniform_(math.log(1e-3), math.log(1e-1))).clamp(min=1e-4)
+        self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))   # inverse softplus
+        self.A_log._no_weight_decay = True
+        self.dt_bias._no_weight_decay = True
+
+        self.o_norm = RMSNorm(self.dv, cfg.norm_eps)
+        self.o_proj = nn.Linear(val_dim, D, bias=False)
+
+    def forward(self, x):
+        B, T, _ = x.shape
+        H, K, V = self.h, self.dk, self.dv
+        q = F.silu(self.q_conv(self.q_proj(x))).view(B, T, H, K)
+        k = F.silu(self.k_conv(self.k_proj(x))).view(B, T, H, K)
+        v = F.silu(self.v_conv(self.v_proj(x))).view(B, T, H, V)
+        q, k = F.normalize(_up(q), dim=-1).to(v.dtype), F.normalize(_up(k), dim=-1).to(v.dtype)
+        beta = torch.sigmoid(_up(self.b_proj(x)))                     # (B, T, H)
+
+        a = _up(self.a_proj(x))
+        A = _up(self.A_log).exp()
+        g = -A * F.softplus(a + _up(self.dt_bias))                     # (B, T, H)
+
+        o = delta_rule_fla(q, k, v, g, beta.to(v.dtype), K ** -0.5)
+
+        gate = self.g_proj(x).view(B, T, H, V)
+        o = self.o_norm(o.to(x.dtype)) * F.silu(gate)
+        return self.o_proj(o.reshape(B, T, H * V))
+
+
 ATTENTION = {
     "softmax": SoftmaxAttention,
     "linear": LinearAttention,
+    "gated_deltanet": GatedDeltaNet,
 }
 
 

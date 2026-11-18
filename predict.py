@@ -2,15 +2,15 @@
 """Write predictions in the format score.py reads: {"id": ..., "prediction": ...} per line.
 
 Full split:
-    python predict.py --checkpoint runs/linear/best.pt --split dev --out runs/linear/dev_pred.jsonl
-    python score.py --gold data/dev.jsonl --predictions runs/linear/dev_pred.jsonl --output runs/linear/dev_scores.json
+    python predict.py --checkpoint runs/gdn/best.pt --split dev --out runs/gdn/dev_pred.jsonl
+    python score.py --gold data/dev.jsonl --predictions runs/gdn/dev_pred.jsonl --output runs/gdn/dev_scores.json
 
 Subset (score.py requires a prediction for every gold id, so also write the matching gold):
     python predict.py --checkpoint runs/smoke/best.pt --split dev --max-examples 200 \
         --max-context-length 128 --out runs/smoke/dev_pred.jsonl --write-gold runs/smoke/dev_gold.jsonl
 
 The test split is for the final evaluation only, so it also needs --final:
-    python predict.py --checkpoint runs/linear/best.pt --split test --final --out runs/linear/test_pred.jsonl
+    python predict.py --checkpoint runs/gdn/best.pt --split test --final --out runs/gdn/test_pred.jsonl
 """
 
 from __future__ import annotations
