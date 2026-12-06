@@ -140,8 +140,8 @@ class ShortConvTest(unittest.TestCase):
                 with_conv = LanguageModel(self.cfg(name, short_conv=4)).double().eval()
                 without = LanguageModel(self.cfg(name))
                 extra.add(with_conv.num_params() - without.num_params())
-                if name == "gated_deltanet":
-                    continue          # fla kernel: CUDA only, no float64
+                if name in ("gated_deltanet", "kda"):
+                    continue          # fla kernels: CUDA only, no float64
                 ids = torch.randint(4, 50, (2, 20))
                 ids2 = ids.clone()
                 ids2[:, 12:] = torch.randint(4, 50, (2, 8))
@@ -161,6 +161,7 @@ class FullPrecisionTest(unittest.TestCase):
         with torch.autocast("cpu", dtype=torch.bfloat16):
             got = linear_attention_chunked(q, k, v)
         torch.testing.assert_close(got, ref, rtol=1e-6, atol=1e-6)
+
 
 
 if __name__ == "__main__":

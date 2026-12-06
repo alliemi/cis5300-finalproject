@@ -24,8 +24,8 @@ class ModelConfig:
     tie_embeddings: bool = True
     rope_base: float = 10000.0     # softmax only
     linear_chunk: int = 64         # linear only
-    conv_size: int = 4             # gated_deltanet
-    expand_v: float = 1.0          # gated_deltanet: value dim = expand_v * head dim
+    conv_size: int = 4             # gated_deltanet / kda
+    expand_v: float = 1.0          # gated_deltanet / kda: value dim = expand_v * head dim
     short_conv: int = 0            # all: shared causal conv before every mixer (0 = off)
 
     def to_dict(self):

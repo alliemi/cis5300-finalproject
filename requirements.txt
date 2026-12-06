@@ -2,6 +2,6 @@
 # Model code:
 torch>=2.3
 numpy
-# GPU only: Triton kernels for gated_deltanet, which needs CUDA and
-# doesn't run without it. Install on the CUDA machine:
+# GPU only: Triton kernels for gated_deltanet and kda, which need CUDA and
+# don't run without it. Install on the CUDA machine:
 #   pip install flash-linear-attention

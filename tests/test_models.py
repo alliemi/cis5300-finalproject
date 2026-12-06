@@ -1,8 +1,8 @@
 """Checks for the attention layers, backbone, data pipeline and decoding.
 
-Runs on CPU. gated_deltanet needs the fla Triton kernel, so its tests run
-only when CUDA and flash-linear-attention are available (run them once on
-the GPU box).
+Runs on CPU. gated_deltanet and kda need the fla Triton kernels, so their
+tests run only when CUDA and flash-linear-attention are available (run them
+once on the GPU box).
 Skipped entirely when PyTorch is not installed.
 """
 
@@ -35,8 +35,8 @@ if HAVE_TORCH:
         base.update(kw)
         return ModelConfig(**base)
 
-HAVE_FLA_GPU = HAVE_TORCH and torch.cuda.is_available() and _fla_kernel() is not None
-FLA_ONLY = {"gated_deltanet"}
+HAVE_FLA_GPU = HAVE_TORCH and torch.cuda.is_available() and _fla_kernel(False) is not None
+FLA_ONLY = {"gated_deltanet", "kda"}
 CPU_ATTENTION = [n for n in ATTENTION if n not in FLA_ONLY] if HAVE_TORCH else []
 
 
@@ -49,7 +49,8 @@ def recurrent_ref_loop(q, k, v, g, beta, scale):
         for h in range(H):
             S = torch.zeros(K, v.shape[-1], dtype=torch.float64)
             for t in range(T):
-                S = g[b, t, h].double().exp() * S
+                a = g[b, t, h].double().exp()
+                S = (a[:, None] if a.dim() else a) * S
                 kt = k[b, t, h].double()
                 S = S - beta[b, t, h].double() * torch.outer(kt, kt @ S) \
                       + beta[b, t, h].double() * torch.outer(kt, v[b, t, h].double())
@@ -110,10 +111,13 @@ class AttentionLayerTest(unittest.TestCase):
         q, k = (F.normalize(torch.randn(B, T, H, K, device=dev), dim=-1) for _ in range(2))
         v = torch.randn(B, T, H, K, device=dev)
         beta = torch.rand(B, T, H, device=dev)
-        g = F.logsigmoid(torch.randn(B, T, H, device=dev) + 3)
-        ref = recurrent_ref_loop(*(t.cpu() for t in (q, k, v, g, beta)), K ** -0.5)
-        got = delta_rule_fla(q, k, v, g, beta, K ** -0.5).double().cpu()
-        torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-3)
+        for per_channel in (False, True):
+            with self.subTest(per_channel=per_channel):
+                shape = (B, T, H, K) if per_channel else (B, T, H)
+                g = F.logsigmoid(torch.randn(*shape, device=dev) + 3)
+                ref = recurrent_ref_loop(*(t.cpu() for t in (q, k, v, g, beta)), K ** -0.5)
+                got = delta_rule_fla(q, k, v, g, beta, K ** -0.5, per_channel).double().cpu()
+                torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-3)
 
     @unittest.skipUnless(HAVE_FLA_GPU, "needs CUDA + flash-linear-attention")
     def test_fla_layers_causal_with_gradients(self):

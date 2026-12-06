@@ -46,7 +46,7 @@ def parse_args(argv=None):
     p.add_argument("--n-layers", type=int, default=4)
     p.add_argument("--n-heads", type=int, default=4)
     p.add_argument("--mlp-ratio", type=float, default=4.0)
-    p.add_argument("--expand-v", type=float, default=1.0, help="GDN value expansion")
+    p.add_argument("--expand-v", type=float, default=1.0, help="GDN/KDA value expansion")
     p.add_argument("--short-conv", type=int, default=0,
                    help="shared causal conv window before every mixer, for all attention types (0 = off)")
     # data
