@@ -1,6 +1,7 @@
 # Generated data: regenerate with generate_data.py (deterministic, seed 5300).
 data/
 data_big/
+data_scaling/
 data.tar.gz
 data_sample.tar.gz
 

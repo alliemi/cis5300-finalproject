@@ -42,7 +42,10 @@ models/               model code (needs PyTorch)
 train.py              CLI: train one model (resumes automatically, scores dev at the end)
 predict.py            CLI: write predictions for score.py (test split needs --final)
 summarize_runs.py     CLI: compare finished runs (standard library only)
+generate_scaling.py   CLI: controlled test sets for the scaling experiments
+run_scaling.py        CLI: score checkpoints on those sets, write tables and plots
 notebooks/colab_train.ipynb   Colab setup + training, with runs saved to Google Drive
+notebooks/colab_scaling.ipynb Colab: run the scaling experiments on trained checkpoints
 tests/                unit tests for the generator, the scorer, the models and training
 ```
 
@@ -124,6 +127,25 @@ Dev scores (10,000 examples: 4,968 recall, 5,032 update):
 | `linear-cur12k` | 0.1753 (1753/10000) | 0.1989 (988/4968) | 0.1520 (765/5032) | 382 (0.0382) | 7735 (0.7735) | 130 (0.0130) |
 
 Softmax attention solves the task perfectly. Linear attention gets 17.5%, and 77% of its answers are another project's value (distractor errors), so it fails to bind the queried project to its value.
+
+### Scaling experiments
+
+In the dev set, context length and project count grow together: 128-token contexts have at most 8 projects, 64 projects appear only at 1024 tokens and up, and nothing is longer than 2048. So dev scores by length can't say whether length or the number of projects makes a model fail. `generate_scaling.py` writes small test sets (1,000 examples each) that change one factor at a time:
+
+| Sweep | Held fixed | Varied |
+|---|---|---|
+| `length/` | 8 projects | 256, 512, 1024, 2048, 4096, 8192 tokens (above 2048 = longer than training) |
+| `projects/` | 2048 tokens | 2, 4, 8, 16, 32, 64 projects |
+
+In the length sweep, the facts are drawn as for a 256-token context (same update counts, distractor updates and needle-position bins), so a longer context only adds filler. Every set has the same format as `data/dev.jsonl` and passes the record checks in `synthdata/checks.py`. Examples that also appear in `data/` are rejected. No retraining is needed: trained checkpoints are scored as they are.
+
+```sh
+python3 generate_scaling.py --out data_scaling          # ~10 s
+python run_scaling.py --sets data_scaling --out runs/scaling \
+    --checkpoint runs/softmax-cur12k/best.pt --checkpoint runs/linear-cur12k/best.pt
+```
+
+`run_scaling.py` writes `results.csv`, `results.md` (tables), `length_sweep.png` and `project_sweep.png` (needs matplotlib), and each set's predictions and `score.py` report under `runs/scaling/<model>/`. Rerunning skips finished parts. On Colab, use `notebooks/colab_scaling.ipynb`.
 
 ## Requirements and tests
 
