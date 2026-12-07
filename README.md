@@ -147,6 +147,38 @@ python run_scaling.py --sets data_scaling --out runs/scaling \
 
 `run_scaling.py` writes `results.csv`, `results.md` (tables), `length_sweep.png` and `project_sweep.png` (needs matplotlib), and each set's predictions and `score.py` report under `runs/scaling/<model>/`. Rerunning skips finished parts. On Colab, use `notebooks/colab_scaling.ipynb`.
 
+#### Scaling results
+
+The four `*-cur12k` checkpoints from [Results](#results), scored on 1,000 examples per set (exact-match accuracy; about ±3 points at worst, less near 0 or 1):
+
+| Context length (8 projects) | `softmax-cur12k` | `linear-cur12k` | `gated_deltanet-cur12k` | `kda-cur12k` |
+|---|---|---|---|---|
+| 256 | 1.000 | 0.089 | 0.999 | 1.000 |
+| 512 | 1.000 | 0.092 | 1.000 | 1.000 |
+| 1024 | 1.000 | 0.107 | 1.000 | 1.000 |
+| 2048 | 0.998 | 0.110 | 1.000 | 1.000 |
+| 4096 (longer than training) | 0.644 | 0.084 | 1.000 | 1.000 |
+| 8192 (longer than training) | 0.040 | 0.086 | 0.998 | 1.000 |
+
+| Projects (2048 tokens) | `softmax-cur12k` | `linear-cur12k` | `gated_deltanet-cur12k` | `kda-cur12k` | Chance (1/projects) |
+|---|---|---|---|---|---|
+| 2 | 1.000 | 0.400 | 0.999 | 1.000 | 0.500 |
+| 4 | 1.000 | 0.205 | 1.000 | 0.999 | 0.250 |
+| 8 | 0.999 | 0.099 | 1.000 | 1.000 | 0.125 |
+| 16 | 0.998 | 0.061 | 1.000 | 0.999 | 0.063 |
+| 32 | 1.000 | 0.023 | 0.992 | 0.996 | 0.031 |
+| 64 | 1.000 | 0.008 | 0.941 | 0.928 | 0.016 |
+
+![Accuracy vs context length](report/figures/scaling_length_sweep.png)
+![Accuracy vs project count](report/figures/scaling_project_sweep.png)
+
+* **Linear attention is at chance.** Its accuracy follows 1/projects (slightly below it), and does not change with context length because it is already at the floor. Most of its answers are another project's value (87–97% with 8 or more projects). Its 17.5% dev accuracy is what guessing gives on a dev set where short contexts have few projects.
+* **Softmax fails only beyond the training length.** It is perfect up to 2048 tokens, then drops to 64% at 4096 and 4% at 8192, where 92% of its answers are not in the context at all. RoPE sees positions it was never trained on.
+* **GDN and KDA generalize to longer contexts.** Both stay at ~100% at 8192 tokens (4× the training length): their recurrence has no position encoding.
+* **Many projects are where GDN and KDA lose accuracy.** Both are perfect up to 16 projects, and drop to 94% (GDN) and 93% (KDA) at 64, mostly by answering another project's value or an outdated one, while softmax stays at 100%. This is consistent with a fixed-size state running out of room. The GDN–KDA difference at 64 projects is within noise.
+
+GDN and KDA were scored on an Apple-silicon Mac with a temporary pure-PyTorch implementation of the gated delta rule (not committed), instead of the fla kernels. On 500 dev examples its predictions matched the fla predictions in `dev_pred.jsonl` exactly, for both models. Softmax and linear used the code as committed.
+
 ## Requirements and tests
 
 The data and scoring code use only the Python 3.9+ standard library. The model code needs `requirements.txt`, and the model tests are skipped when PyTorch is missing.
