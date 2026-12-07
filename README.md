@@ -125,6 +125,10 @@ Dev scores (10,000 examples: 4,968 recall, 5,032 update):
 
 Softmax attention solves the task perfectly. Linear attention gets 17.5%, and 77% of its answers are another project's value (distractor errors), so it fails to bind the queried project to its value.
 
+## Training analysis
+
+To run, place `curriculum-on-logs.zip` in `runs/` and run [notebooks/training_analysis.ipynb](notebooks/training_analysis.ipynb).
+
 ## Requirements and tests
 
 The data and scoring code use only the Python 3.9+ standard library. The model code needs `requirements.txt`, and the model tests are skipped when PyTorch is missing.
